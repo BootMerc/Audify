@@ -11,6 +11,7 @@ import com.music.audify.ui.graphics.smootherStep
 import com.music.audify.playback.PlaybackPosition
 import com.music.audify.sharedui.resources.*
 
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.ImageBitmap
 import com.music.audify.ui.components.TrackTextSwitch
 import com.music.audify.ui.components.VideoThumbnails
@@ -914,6 +915,8 @@ private fun SlidingPlayerDeck(
     }
 }
 
+private const val PLAYER_LIGHT_ART_LUMINANCE = 0.58f
+
 /**
  * Apple Music's Now Playing, closely: artwork that shrinks when paused, a
  * hairline scrubber with elapsed / remaining either side, oversized transport
@@ -1057,11 +1060,15 @@ fun NowPlayingScreen(
     // already made. Plain white until it is known, and for a sleeve with no
     // colour to give.
     val artworkTint = rememberPlayerTint(remoteArt, ART_PX) ?: Color.White
+    // The player backdrop is deliberately darkened/blurred from the artwork.
+    // Its foreground must therefore stay pale even when the extracted tint is
+    // bright; inverting a pale tint to near-black made controls and unsung lyric
+    // lines disappear against dark mesh surfaces on saturated covers.
+    val contrastArtworkTint = artworkTint
 
-    // Media-player convention: the player always owns light status icons. The
-    // top treatment below, rather than a window-flag flip per cover, provides
-    // their contrast and stays visually stable through artwork transitions.
-    StatusBarIcons(dark = false)
+    // Match system-bar foreground to the actual artwork. A white sleeve needs
+    // dark status icons; forcing light icons made the source caption disappear.
+    StatusBarIcons(dark = (artTopLuminance ?: 0f) >= PLAYER_LIGHT_ART_LUMINANCE)
     // Composed only while the player is, so closing it brings the bar back.
     // The layout below reads [stableStatusBarInsets] and keeps its place.
     val hideStatusBar by PlayerSettings.hideStatusBar.collectAsStateWithLifecycle()
@@ -2424,7 +2431,7 @@ fun NowPlayingScreen(
     // Back to plain white while a Spotify Canvas fills the screen: the video
     // is the backdrop then, not the sleeve the tint was read from.
     val playerTint by animateColorAsState(
-        targetValue = if (spotifyCanvasPresentation) Color.White else artworkTint,
+        targetValue = if (spotifyCanvasPresentation) Color.White else contrastArtworkTint,
         animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
         label = "playerTint",
     )

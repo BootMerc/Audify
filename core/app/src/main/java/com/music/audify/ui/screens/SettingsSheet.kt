@@ -179,6 +179,8 @@ import com.music.audify.ui.components.languageDisplayNameRes
 import com.music.audify.ui.components.MessageState
 import com.music.audify.ui.components.SearchField
 import com.music.audify.ui.components.liquidGlassRim
+import com.music.audify.ui.components.liquidGlass
+import com.music.audify.ui.components.LocalLiquidGlassEnabled
 import com.music.audify.ui.components.thumbnailBorder
 import com.music.audify.ui.performance.resolvePerformanceRefreshRate
 import com.music.audify.ui.performance.supportedPerformanceRefreshRates
@@ -455,15 +457,25 @@ fun SettingsScreen(
     // Unduhannya berjalan di AutomixModelService dan tampil di manager unduhan.
     var automixModelStep by remember { mutableIntStateOf(0) }
     val automixDownloading by AutomixModels.downloading.collectAsStateWithLifecycle()
+    val automixModelProgress by AutomixModels.progress.collectAsStateWithLifecycle()
+    var automixModelsReady by remember { mutableStateOf<Boolean?>(null) }
     val startAutomixDownload: () -> Unit = {
         automixModelStep = 0
         AutomixModels.start(context)
     }
-    // Automix tidak boleh menyala tanpa modelnya (mis. data lama atau hasil restore).
-    LaunchedEffect(smartFade) {
+    // A stale restored Automix preference must not leave the feature enabled
+    // without its verified models. Merely opening Settings is a passive check:
+    // only the user's explicit ON action below may ask to download them.
+    LaunchedEffect(smartFade, automixDownloading) {
+        val ready = withContext(Dispatchers.IO) { AutomixModels.isReady(context) }
+        automixModelsReady = ready
         if (smartFade) {
-            val ready = withContext(Dispatchers.IO) { AutomixModels.isReady(context) }
-            if (!ready) AppSettings.setSmartFadeEnabled(false)
+            if (!ready) {
+                AppSettings.setSmartFadeEnabled(false)
+                // Do not show the download confirmation during Settings entry.
+                // The next explicit attempt to enable Automix opens it.
+                automixModelStep = 0
+            }
         }
     }
     var confirmClearCanvasCache by remember { mutableStateOf(false) }
@@ -983,20 +995,32 @@ fun SettingsScreen(
             }
             val autoDownloadLikedTitle = stringResource(R.string.auto_download_liked_songs)
             row(autoDownloadLikedTitle, "liked", "favourites", "automatic", "background") {
-                SettingsSubRow(
+                SettingsRow(
+                    icon = SfIcons.Download,
                     title = autoDownloadLikedTitle,
-                    checked = autoDownloadLikedSongs,
-                    onCheckedChange = AppSettings::setAutoDownloadLikedSongs,
                     subtitle = stringResource(R.string.auto_download_liked_songs_subtitle),
+                    trailing = {
+                        IosSwitch(
+                            checked = autoDownloadLikedSongs,
+                            onCheckedChange = AppSettings::setAutoDownloadLikedSongs,
+                        )
+                    },
+                    onClick = { AppSettings.setAutoDownloadLikedSongs(!autoDownloadLikedSongs) },
                 )
             }
             val downloadLikedTitle = stringResource(R.string.download_liked_songs)
             row(downloadLikedTitle, "liked music", "offline", "automatic") {
-                SettingsSubRow(
+                SettingsRow(
+                    icon = SfIcons.LibraryMusic,
                     title = downloadLikedTitle,
-                    checked = downloadLikedSongs,
-                    onCheckedChange = AppSettings::setDownloadLikedSongs,
                     subtitle = stringResource(R.string.download_liked_songs_subtitle),
+                    trailing = {
+                        IosSwitch(
+                            checked = downloadLikedSongs,
+                            onCheckedChange = AppSettings::setDownloadLikedSongs,
+                        )
+                    },
+                    onClick = { AppSettings.setDownloadLikedSongs(!downloadLikedSongs) },
                 )
             }
             val exportDownloadsTitle = stringResource(R.string.export_compatible_downloads)
@@ -1226,10 +1250,13 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = SfIcons.AutoAwesome,
                         title = automixTitle,
-                        subtitle = if (smartFade) {
-                            stringResource(R.string.automix_enabled_subtitle)
-                        } else {
-                            stringResource(R.string.automix_disabled_subtitle)
+                        subtitle = when {
+                            automixDownloading -> stringResource(R.string.automix_downloading_models, automixModelProgress)
+                            automixModelsReady == true && smartFade -> stringResource(R.string.automix_on_models_verified)
+                            automixModelsReady == true -> stringResource(R.string.automix_off_models_verified)
+                            automixModelsReady == false -> stringResource(R.string.automix_off_models_need_download)
+                            smartFade -> stringResource(R.string.automix_enabled_subtitle)
+                            else -> stringResource(R.string.automix_disabled_subtitle)
                         },
                         trailing = {
                             IosSwitch(
@@ -3999,6 +4026,7 @@ internal fun SettingsGroup(
     topSpacing: Dp = 26.dp,
     content: @Composable () -> Unit,
 ) {
+    val useLiquidGlass = LocalLiquidGlassEnabled.current && isGlassSupported()
     if (header != null) {
         Text(
             text = header.uppercase(Locale.ROOT),
@@ -4019,7 +4047,10 @@ internal fun SettingsGroup(
             .fillMaxWidth()
             .padding(horizontal = GROUP_INSET)
             .clip(GroupShape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .then(
+                if (useLiquidGlass) Modifier.liquidGlass(GroupShape)
+                else Modifier.background(MaterialTheme.colorScheme.surfaceVariant),
+            )
             .border(
                 1.dp,
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f),
@@ -4092,35 +4123,41 @@ internal fun SettingsRow(
             )
             .alpha(if (enabled) 1f else 0.45f)
             .heightIn(min = 52.dp)
-            .padding(horizontal = ROW_INSET, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        // Descriptions may wrap to several lines. Keep the icon and trailing
+        // control anchored to the first line instead of centring them through
+        // a tall row; compact title-only rows remain vertically centred.
+        verticalAlignment = if (subtitle != null || subtitleContent != null) {
+            Alignment.Top
+        } else {
+            Alignment.CenterVertically
+        },
     ) {
         if (iconPainter != null) {
             Icon(
                 painter = iconPainter,
                 contentDescription = null,
                 tint = iconTint ?: MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(ICON_SIZE),
+                modifier = Modifier.size(ICON_SIZE).padding(top = 2.dp),
             )
         } else if (icon != null) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = iconTint ?: MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(ICON_SIZE),
+                modifier = Modifier.size(ICON_SIZE).padding(top = 2.dp),
             )
         }
-        Spacer(Modifier.width(ICON_GAP))
+        Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    // Judul yang mengalah saat sempit; badge diukur lebih dulu dan tetap utuh.
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f),
                 )
                 if (badge != null) {
                     Spacer(Modifier.width(8.dp))
@@ -4134,12 +4171,12 @@ internal fun SettingsRow(
                     text = subtitle,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(6.dp))
         if (trailing != null) {
             trailing()
         } else if (value != null || onClick != null) {
@@ -4185,9 +4222,9 @@ internal fun SettingsSubRow(
                     text = title,
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f),
                 )
                 if (badge != null) {
                     Spacer(Modifier.width(8.dp))

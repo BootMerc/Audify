@@ -99,6 +99,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
@@ -162,8 +163,6 @@ import kotlinx.coroutines.launch
 
 /** Returns true if any character in [text] belongs to a BMP RTL script. */
 private fun isRtl(text: String): Boolean {
-    var rtlCount = 0
-    var ltrCount = 0
     for (ch in text) {
         val code = ch.code
         // Hebrew presentation forms
@@ -171,12 +170,16 @@ private fun isRtl(text: String): Boolean {
         val dir = Character.getDirectionality(ch)
         when (dir) {
             Character.DIRECTIONALITY_RIGHT_TO_LEFT,
-            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC -> rtlCount++
-            Character.DIRECTIONALITY_LEFT_TO_RIGHT -> ltrCount++
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC -> return true
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return false
         }
     }
-    return rtlCount > ltrCount
+    return false
 }
+
+/** True only where UTF-16 character masking is safe for the lyric effects. */
+private fun String.isPlainAsciiForGlyphAnimation(): Boolean =
+    all { it.code in 0x20..0x7E }
 
 /** Whether [text] carries Arabic-script letters (Persian, Arabic, Urdu…). */
 private fun usesArabicScript(text: String): Boolean = text.any { ch ->
@@ -199,10 +202,15 @@ private fun voiceStyle(
     text: String,
     alignEnd: Boolean,
     laneLocked: Boolean,
-): TextStyle = base.copy(
-    textAlign = if (alignsRight(text)) TextAlign.Right else TextAlign.Left,
-    textDirection = if (isRtl(text)) androidx.compose.ui.text.style.TextDirection.Rtl else androidx.compose.ui.text.style.TextDirection.Ltr,
-)
+): TextStyle {
+    // Keep provider-supplied alignment metadata from moving ordinary lines.
+    // Only Arabic-script lyrics use a right-anchored RTL layout.
+    val rtl = usesArabicScript(text)
+    return base.copy(
+        textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
+        textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr,
+    )
+}
 
 /**
  * How far back the part of the playing line that hasn't been sung yet is held.
@@ -869,6 +877,32 @@ private fun SweptLyricLine(
     /** What the words are set in — see [PanelVoice] for which lines differ. */
     color: Color = Color.White,
 ) {
+    // Reassert alignment at the drawing leaf so inherited styles cannot centre
+    // short lines while longer lines happen to appear left-aligned.
+    val drawStyle = remember(style, line.text) {
+        val rtl = usesArabicScript(line.text)
+        style.copy(
+            textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
+            textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr,
+        )
+    }
+    // The karaoke sweep/rise/glow layers mask UTF-16 character ranges. Those
+    // ranges are not equivalent to rendered glyph clusters for Arabic shaping,
+    // Indic conjuncts, combining marks, emoji sequences, or bidi text. Render
+    // every non-plain-ASCII line as one native paragraph so Compose/the platform
+    // owns shaping, grapheme boundaries, and bidirectional ordering. This is a
+    // deliberate universal fallback, not an Arabic-only script exception.
+    if (!line.text.isPlainAsciiForGlyphAnimation()) {
+        Text(
+            text = line.text,
+            style = drawStyle,
+            color = color.copy(alpha = dimAlpha),
+            maxLines = maxLines,
+            overflow = overflow,
+            modifier = modifier,
+        )
+        return
+    }
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
 
     // Filled in and read back a letter at a time inside the draw lambdas, and
@@ -971,26 +1005,27 @@ private fun SweptLyricLine(
 
     val right = alignsRight(line.text)
     Box(
-        modifier.lyricParticles(layout, translationProgress, glowRoom),
+        modifier.fillMaxWidth().lyricParticles(layout, translationProgress, glowRoom),
         contentAlignment = if (right) AbsoluteAlignment.TopRight else AbsoluteAlignment.TopLeft,
     ) {
         Text(
             text = line.text,
-            style = style,
+            style = drawStyle,
             color = color.copy(alpha = dimAlpha),
             maxLines = maxLines,
             overflow = overflow,
             onTextLayout = { layout = it },
-            modifier = riseAgainst(room),
+            modifier = Modifier.fillMaxWidth().then(riseAgainst(room)),
         )
         if (glowAlpha > 0.01f) {
             Text(
                 text = line.text,
-                style = style,
+            style = drawStyle,
                 color = color,
                 maxLines = maxLines,
                 overflow = overflow,
                 modifier = Modifier
+                    .fillMaxWidth()
                     .graphicsLayer { alpha = glowAlpha }
                     .blur(glowRadius, BlurredEdgeTreatment.Unbounded)
                     // Each letter is masked to its own brightness with DstIn,
@@ -1024,7 +1059,7 @@ private fun SweptLyricLine(
         }
         Text(
             text = line.text,
-            style = style,
+                style = drawStyle,
             color = color,
             maxLines = maxLines,
             overflow = overflow,
@@ -1034,6 +1069,7 @@ private fun SweptLyricLine(
             // that at most two of them have.
             modifier = riseAgainst(
                 Modifier
+                    .fillMaxWidth()
                     .graphicsLayer {
                         compositingStrategy = if (feather) {
                             CompositingStrategy.Offscreen
@@ -1883,6 +1919,13 @@ private fun LyricsPanelList(
     val subReveal = rememberSubLyricsReveal(subLines, trackKey)
 
     val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
+    // Arabic-script rows can be substantially taller than Latin rows once
+    // contextual glyph shaping and combining marks are measured. The usual
+    // staggered translation is tuned for uniform row heights; moving each
+    // variable-height row by the same delta can make neighbours collide.
+    // Keep the list's measured positions stable for these tracks while
+    // retaining the colour/blur hand-off and karaoke sweep.
+    val hasArabicScript = remember(lines) { lines.any { usesArabicScript(it.text) } }
     // Only a song that actually names a second voice is laid out as one. A
     // single-voice song has every line on the left already, so splitting the
     // panel into lanes for it would just be a narrower panel.
@@ -1992,21 +2035,9 @@ private fun LyricsPanelList(
             listState.layoutInfo.visibleItemsInfo.any { it.index == currentLine }
         }
     }
-    // Paused, there is no song to follow back to, so a hand scroll should sit
-    // wherever it was left rather than snapping back on these timers.
-    LaunchedEffect(browsingByDrag, activeOnScreen, listState.isScrollInProgress, panelPlaying) {
-        if (panelPlaying && browsingByDrag && activeOnScreen && !listState.isScrollInProgress) {
-            delay(600)
-            browsingByDrag = false
-        }
-    }
-
-    LaunchedEffect(browsingByDrag, listState.isScrollInProgress, panelPlaying) {
-        if (panelPlaying && browsingByDrag && !listState.isScrollInProgress) {
-            delay(5_000)
-            browsingByDrag = false
-        }
-    }
+    // Manual browsing stays paused until the reader explicitly returns to the
+    // playing line. Time-based resets fought the user's reading and could pull
+    // the list away after 600 ms or 5 seconds without warning.
 
     // The panel's own journey, published so each row can work out how far
     // behind it should be running. Held as a plain value plus a frame clock
@@ -2374,7 +2405,13 @@ private fun LyricsPanelList(
                     .graphicsLayer {
                         scaleX = scale
                         scaleY = scale
-                        transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
+                        // A non-duet Arabic line is physically right-aligned
+                        // too; scale it from that edge rather than pulling the
+                        // words across the panel during the active-line swell.
+                        transformOrigin = TransformOrigin(
+                            if (alignsRight(line.text)) 1f else 0f,
+                            0.5f,
+                        )
                         alpha = if (isSynced) lineAlpha else lineAlpha * readingFocus(listState, index)
                         // Held back against the list's own movement: the list
                         // has already taken this row part of the way, so giving
@@ -2386,7 +2423,7 @@ private fun LyricsPanelList(
                         // Rows with nothing to catch up on never read the clock
                         // at all, so a handover only invalidates the handful of
                         // layers that are actually fanning out.
-                        translationY = if (staggerDelay <= 0f) {
+                        translationY = if (hasArabicScript || staggerDelay <= 0f) {
                             0f
                         } else {
                             val elapsed = since.floatValue
@@ -2648,7 +2685,9 @@ internal fun LyricsPanel(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
-    val browsingState = remember { mutableStateOf(false) }
+    // A new track starts following its own lyrics, never the previous track's
+    // manual-browse state.
+    val browsingState = remember(trackKey) { mutableStateOf(false) }
     val followLine = remember { mutableIntStateOf(-1) }
     // Only worth showing while the line being sung is off screen: with it in
     // view the panel hands itself back on its own within a moment.
@@ -2666,8 +2705,12 @@ internal fun LyricsPanel(
         animationSpec = tween(durationMillis = 260, easing = LYRIC_EASING),
         label = "lyricReturn",
     )
-    val returnDescription = stringResource(Res.string.now_playing)
-    Box(modifier) {
+    val returnDescription = stringResource(Res.string.back_to_current_line)
+    Box(modifier.clipToBounds()) {
+        // The player already paints one full-screen, blurred artwork backdrop
+        // behind this panel. A second cover here creates a dark rectangle with
+        // hard edges around the lyrics. Keep the panel transparent so the same
+        // artwork wash continues behind the words and out to the player edges.
         LyricsPanelList(
             lines = lines,
             subLines = subLines,
@@ -2775,7 +2818,19 @@ private fun PanelVoice(
     val arabicScript = remember(line.text) { usesArabicScript(line.text) }
     val lyricStyle = if (arabicScript) {
         val vazirmatn = Font(Res.font.vazirmatn_regular)
-        remember(style, vazirmatn) { style.copy(fontFamily = FontFamily(vazirmatn)) }
+        remember(style, vazirmatn) {
+            // Arabic combining marks and ascenders need more vertical room than
+            // the Latin line-height. A tight 41sp box clips/overlaps adjacent
+            // rows on some Android font renderers.
+            style.copy(
+                fontFamily = FontFamily(vazirmatn),
+                lineHeight = maxOf(style.lineHeight.value, style.fontSize.value * 1.5f).sp,
+                lineHeightStyle = LineHeightStyle(
+                    LineHeightStyle.Alignment.Center,
+                    LineHeightStyle.Trim.None,
+                ),
+            )
+        }
     } else style
     // The line being sung is white; every other one — sung or still to come —
     // takes the sleeve's tint, as the rest of the player's secondary text does
@@ -2795,7 +2850,7 @@ private fun PanelVoice(
             label = "motionTail",
         )
         Box(
-            modifier = modifier.padding(room),
+            modifier = modifier.fillMaxWidth().padding(room),
             contentAlignment = if (alignsRight(line.text)) {
                 AbsoluteAlignment.TopRight
             } else {
@@ -2808,7 +2863,7 @@ private fun PanelVoice(
                 lyricStyle,
                 color.copy(alpha = motionTail),
                 color,
-                Modifier,
+                Modifier.fillMaxWidth(),
             )
         }
     } else if (line.isWordSynced && !browsing) {
@@ -2828,7 +2883,7 @@ private fun PanelVoice(
         SweptLyricLine(
             line = line,
             clock = clock,
-            style = lyricStyle,
+            style = voiceStyle(lyricStyle, line.text, alignEnd = false, laneLocked = false),
             dimAlpha = tail,
             modifier = modifier,
             glowAlpha = glowAlpha,
@@ -2852,7 +2907,7 @@ private fun PanelVoice(
         SweptLyricLine(
             line = line,
             clock = clock,
-            style = lyricStyle,
+            style = voiceStyle(lyricStyle, line.text, alignEnd = false, laneLocked = false),
             dimAlpha = tail,
             modifier = modifier,
             glowAlpha = 0f,
@@ -2880,10 +2935,10 @@ private fun PanelVoice(
         var layout by remember(line.text) { mutableStateOf<TextLayoutResult?>(null) }
         Text(
             text = line.text,
-            style = lyricStyle,
+            style = voiceStyle(lyricStyle, line.text, alignEnd = false, laneLocked = false),
             color = color.copy(alpha = lit),
             onTextLayout = { layout = it },
-            modifier = modifier.lyricParticles(layout, translationProgress, room).padding(room),
+            modifier = modifier.fillMaxWidth().lyricParticles(layout, translationProgress, room).padding(room),
         )
     }
 }

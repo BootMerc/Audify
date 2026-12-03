@@ -80,6 +80,13 @@ android {
         versionCode = rootProject.extra["audifyVersionCode"] as Int
         versionName = rootProject.extra["audifyVersionName"] as String
 
+        // Match the ABIs actually shipped below. Without abiFilters, the
+        // universal APK also picks up x86 (32-bit) native libraries from
+        // dependencies even though no x86 split is produced.
+        ndk {
+            abiFilters += setOf("armeabi-v7a", "arm64-v8a", "x86_64")
+        }
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Last.fm credentials are supplied locally and never committed.
@@ -219,6 +226,13 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging {
+        jniLibs {
+            // Compress native libraries inside the sideloadable APK instead of
+            // storing every ABI's ELF payload verbatim. Android extracts these
+            // libraries at install time, preserving all native features while
+            // reducing the APK's download size. Installed storage remains larger.
+            useLegacyPackaging = true
+        }
         resources {
             // SMBJ's BouncyCastle and jspecify both ship this descriptor.
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
@@ -227,8 +241,8 @@ android {
         }
     }
     androidResources {
-        // Bundle the Automix ONNX models in the APK. This preserves first-launch
-        // offline availability and the original no-download-required behaviour.
+        // Automix ONNX weights are deliberately not Android assets; they are
+        // downloaded on demand after the user enables the feature.
     }
     buildFeatures {
         compose = true

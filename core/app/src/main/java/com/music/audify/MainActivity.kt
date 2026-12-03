@@ -80,7 +80,7 @@ import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.History
 import com.music.audify.ui.icons.SfIcons
 import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Upgrade
 import com.music.audify.data.listentogether.ServerConnectionState
@@ -115,7 +115,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -381,13 +381,11 @@ import com.music.audify.data.toGroup
 import com.music.audify.data.settings.LibraryViewType
 import com.music.audify.data.settings.LocalMusicSort
 import com.music.audify.ui.screens.HomeScreen
+import com.music.audify.ui.screens.isQuickPicksShelfTitle
 import com.music.audify.ui.screens.LibraryGridPage
 import com.music.audify.ui.screens.LibraryScreen
 import com.music.audify.ui.screens.MoodGenrePlaylistsScreen
 import com.music.audify.ui.screens.SearchScreen
-import com.music.audify.ui.screens.FeedbackDialog
-import com.music.audify.ui.screens.FeedbackWelcomeDialog
-import com.music.audify.ui.screens.isFeedbackWelcomeDue
 import com.music.audify.data.settings.SongSort
 import com.music.audify.ui.onboarding.OnboardingScreen
 import com.music.audify.ui.replay.ReplayScreen
@@ -414,6 +412,13 @@ import java.util.Locale
 
 /** A full first screen of a native YouTube Music radio before AutoPlay tops it up. */
 /** How much of an artist page's header scrolls away before the top fade begins. */
+/** Keep the provider's Quick Picks shelf: its music tracks can be flagged as videos internally. */
+private fun List<HomeShelf>.withoutVideosPreservingQuickPicks(): List<HomeShelf> =
+    flatMap { shelf ->
+        if (isQuickPicksShelfTitle(shelf.title)) listOf(shelf)
+        else listOf(shelf).withoutVideos()
+    }
+
 private const val TOP_FADE_START = 0.55f
 
 /** How much of the header's height the fade takes to reach full strength. */
@@ -671,7 +676,7 @@ private fun AudifyApp(
     val pinnedPlaylistLimitTemplate = stringResource(R.string.pinned_playlist_limit)
     val couldntOpenLinkMessage = stringResource(R.string.couldnt_open_link)
     val loginFailedMessage = stringResource(R.string.login_failed)
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val hazeState = remember { HazeState() }
     // Recording the backdrop layer costs a draw pass, so it only runs when a
     // liquid-glass surface (the nav bar or artwork-page back button) can sample it.
@@ -949,31 +954,6 @@ private fun AudifyApp(
     onboardingShown.targetState = !onboardingComplete
     val onboardingVisible = onboardingShown.currentState || onboardingShown.targetState
 
-    // Ask for optional feedback once per eight-day window. The timestamp is
-    // local-only; no analytics, account identifier, or listening data is used.
-    val feedbackWelcomePreferences = remember(context) {
-        context.getSharedPreferences("feedback_welcome", android.content.Context.MODE_PRIVATE)
-    }
-    var showFeedbackWelcome by remember { mutableStateOf(false) }
-    var feedbackFormKind by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(onboardingComplete) {
-        if (onboardingComplete) {
-            val lastDismissed = feedbackWelcomePreferences.getLong("dismissed_at", 0L)
-            showFeedbackWelcome = isFeedbackWelcomeDue(System.currentTimeMillis(), lastDismissed)
-        }
-    }
-    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-        if (onboardingComplete && feedbackFormKind == null) {
-            val lastDismissed = feedbackWelcomePreferences.getLong("dismissed_at", 0L)
-            showFeedbackWelcome = isFeedbackWelcomeDue(System.currentTimeMillis(), lastDismissed)
-        }
-    }
-    val dismissFeedbackWelcome: () -> Unit = {
-        feedbackWelcomePreferences.edit().putLong("dismissed_at", System.currentTimeMillis()).apply()
-        showFeedbackWelcome = false
-    }
-    BackHandler(enabled = showFeedbackWelcome) { dismissFeedbackWelcome() }
-
     // ---- Navigation ----
     // One back stack for every page: the routes pushed over the tabs, and the
     // album / artist / playlist pages interleaved with them — see
@@ -1058,7 +1038,7 @@ private fun AudifyApp(
         if (loaded != null && (hideHomeVideos || hideHomeRecents || hideExplicitContent)) {
             var shelves = loaded.data
             if (hideHomeRecents) shelves = shelves.filterNot { it.title == YtMusicRepository.RECENT_TITLE }
-            if (hideHomeVideos) shelves = shelves.withoutVideos()
+            if (hideHomeVideos) shelves = shelves.withoutVideosPreservingQuickPicks()
             if (hideExplicitContent) {
                 shelves = shelves.mapNotNull { shelf ->
                     val visible = shelf.items.filter { isVisibleWithExplicitFilter(it.isExplicit, true) }
@@ -2066,7 +2046,7 @@ private fun AudifyApp(
             scope.launch {
                 val songs = TopPicks.queue(pick).getOrNull().orEmpty()
                 if (request != playRequestGeneration) return@launch
-                val activeController = controller ?: return@launch
+                val activeController = controller
                 if (songs.isEmpty()) {
                     Toast.makeText(context, R.string.couldnt_load_tracks, Toast.LENGTH_SHORT).show()
                     return@launch
@@ -2847,7 +2827,7 @@ private fun AudifyApp(
             val now = java.time.LocalTime.now()
             val block = selectTimeAwareHourBlock(now, ListeningStats.summary(ReplayPeriod.ALL_TIME).hourOfDay.map(Long::toInt))
             val quickPickIds = availableShelves
-                .firstOrNull { it.title.contains("quick picks", ignoreCase = true) }
+                .firstOrNull { isQuickPicksShelfTitle(it.title) }
                 ?.items.orEmpty().mapNotNull { it.videoId }.toSet()
             val sourceShelf = block?.let {
                 selectTimeAwareDiscoveryShelf(availableShelves, it, quickPickIds)
@@ -3291,8 +3271,8 @@ private fun AudifyApp(
                             // tabs, Library sub-pages, Settings and other routes
                             // all use the same restrained directional movement.
                             val forward = when {
-                                tabSwap -> (target as AppDestination.Tab).index >=
-                                    (initial as AppDestination.Tab).index
+                                tabSwap -> target.index >=
+                                    initial.index
                                 libraryShowAllSwap -> target.isShowAll()
                                 initial is AppDestination.Route && target is AppDestination.Route ->
                                     target.entry.id >= initial.entry.id
@@ -3828,6 +3808,7 @@ private fun AudifyApp(
                                     viewModel.openDetail(id, name, "Artist", null, BrowseType.ARTIST)
                                 },
                                 onAddSuggested = { song -> viewModel.addSuggestedSong(page.browseId, song) },
+                                onRetry = { viewModel.retryDetail(page.browseId) },
                                 onAddSongs = if (localPlaylists.any { it.browseId == page.browseId }) {
                                     {
                                         // Kept on this device: same popup, picks go to the local store.
@@ -4127,7 +4108,7 @@ private fun AudifyApp(
                                 },
                                 onBrowseClick = { item ->
                                     viewModel.recordEntity(SearchHistoryEntity(
-                                        id = item.browseId ?: "",
+                                        id = item.browseId,
                                         title = item.title,
                                         subtitle = item.subtitle.ifBlank { "" },
                                         artworkUrl = item.thumbnailUrl,
@@ -4447,7 +4428,7 @@ private fun AudifyApp(
                         AppRoute.SmartPlaylists, AppRoute.SmartPlaylistCreate, is AppRoute.SmartPlaylistDetail -> stringResource(R.string.smart_playlists)
                         is AppRoute.Podcasts -> "Podcasts"
                         null -> when {
-                            detail != null && detailActiveShelf != null -> detailActiveShelf?.title.orEmpty()
+                            detail != null && detailActiveShelf != null -> detailActiveShelf.title
                             detail != null -> detail.title
                             selectedMoodGenre != null -> selectedMoodGenre?.title.orEmpty()
                             selectedTab == TAB_SEARCH -> searchLabel
@@ -4608,7 +4589,7 @@ private fun AudifyApp(
                                 Box {
                                     IconButton(onClick = { librarySortMenuOpen = true }) {
                                         Icon(
-                                            Icons.Rounded.Sort,
+                                            Icons.AutoMirrored.Rounded.Sort,
                                             contentDescription = stringResource(R.string.sort_library),
                                             tint = MaterialTheme.colorScheme.onSurface,
                                         )
@@ -4650,7 +4631,7 @@ private fun AudifyApp(
                                     onClick = { if (isLocalDetail) folderMenuOpen = true else songSortMenuOpen = true },
                                 ) {
                                     Icon(
-                                        Icons.Rounded.Sort,
+                                        Icons.AutoMirrored.Rounded.Sort,
                                         contentDescription = stringResource(
                                             if (isLocalDetail) R.string.sort_music else R.string.sort_songs,
                                         ),
@@ -5032,7 +5013,6 @@ private fun AudifyApp(
                     val original = convertedFromVideo
                     val originalAudio = convertedFromAudio
                     when {
-                        c == null -> Unit
                         original != null && (
                             convertedAudioId == song.videoId ||
                                 convertedAudioId == versionEffectiveSong.videoId ||
@@ -5274,7 +5254,7 @@ private fun AudifyApp(
                     controller?.currentMediaItem?.mediaId == song.videoId
                 ) {
                     {
-                        controller?.revertToOriginal()
+                        controller.revertToOriginal()
                         songActions = null
                     }
                 } else {
@@ -5321,7 +5301,7 @@ private fun AudifyApp(
                         songActions = null
                         scope.launch {
                             val text = TrackLog.forTrack(song, NerdStats.current.value)
-                            clipboard.setText(AnnotatedString(text))
+                            clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(android.content.ClipData.newPlainText("Audify track log", text)))
                             // The line count, not just "copied": it is the
                             // one thing the system's own paste confirmation
                             // doesn't say, and an empty log is a real
@@ -5374,7 +5354,7 @@ private fun AudifyApp(
         // back, the drag down to put it away (see [playerPullDown]) and the ⋯
         // menu above it. The volume keys reach the activity, which already
         // handles them.
-        if (playerRaised && playerSong != null) {
+        if (playerRaised) {
             DisposableEffect(playerSheetMotion) {
                 playerDock.sheetOffset = playerSheetMotion::position
                 onDispose {
@@ -5416,10 +5396,6 @@ private fun AudifyApp(
                 viewModel.onFilterChange(SearchFilter.ALL)
                 addSongsSuggestions = null
                 val seed = player.song
-                if (seed == null) {
-                    addSongsSuggestions = emptyList()
-                    return@LaunchedEffect
-                }
                 loadAutoplayTracks(existing = player.queue, seedSong = seed, limit = 8)
                     .onSuccess { addSongsSuggestions = it }
                     .onFailure { addSongsSuggestions = emptyList() }
@@ -5539,7 +5515,7 @@ private fun AudifyApp(
                             if (resolvedAlbumId != null) {
                                 viewModel.openDetail(
                                     resolvedAlbumId,
-                                    song.albumName ?: links?.albumName ?: song.title,
+                                    song.albumName ?: links.albumName ?: song.title,
                                     song.artist,
                                     song.thumbnailUrl,
                                     BrowseType.ALBUM,
@@ -5878,9 +5854,9 @@ private fun AudifyApp(
             val pinnedPlaylists by AppSettings.pinnedPlaylists.collectAsStateWithLifecycle()
             // Device playlists and directories have nowhere on the Library
             // page to be pinned to that would still mean anything off-device.
-            val pinnableId = target.browseId?.takeIf {
+            val pinnableId = target.browseId?.takeIf { id ->
                 target.type == BrowseType.PLAYLIST &&
-                    !it.startsWith(OfflinePlaylists.PREFIX) && !it.startsWith(LocalGroups.PREFIX)
+                    !id.startsWith(OfflinePlaylists.PREFIX) && !id.startsWith(LocalGroups.PREFIX)
             }
             // One of the offline player's own playlists, which are the user's
             // to rename and delete — all but Liked, which is the app's.
@@ -6311,24 +6287,6 @@ private fun AudifyApp(
             }
         }
 
-        // ---- Update available (once per launch; held until the welcome is done) ----
-        if (showFeedbackWelcome && onboardingComplete) {
-            FeedbackWelcomeDialog(
-                onDismiss = dismissFeedbackWelcome,
-                onSuggestFeature = {
-                    dismissFeedbackWelcome()
-                    feedbackFormKind = "feature"
-                },
-                onReportBug = {
-                    dismissFeedbackWelcome()
-                    feedbackFormKind = "bug"
-                },
-            )
-        }
-        feedbackFormKind?.let { kind ->
-            FeedbackDialog(kind = kind, onDismiss = { feedbackFormKind = null })
-        }
-
         if (showUpdateDialog && onboardingComplete) {
             updateNotice?.let { update ->
                 UpdateAvailableDialog(
@@ -6494,7 +6452,7 @@ private fun AudifyApp(
             // Recents stays in this list while it is hidden, so it can be shown again.
             val layoutShelves = remember(homeState, hideHomeVideos) {
                 val loaded = (homeState as? UiState.Success)?.data.orEmpty()
-                if (hideHomeVideos) loaded.withoutVideos() else loaded
+                if (hideHomeVideos) loaded.withoutVideosPreservingQuickPicks() else loaded
             }
             HomeLayoutDialog(
                 hazeState = hazeState,
